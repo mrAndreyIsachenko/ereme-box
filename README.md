@@ -5,6 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](./pyproject.toml)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-success.svg)](./pyproject.toml)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24945467.svg)](https://doi.org/10.5281/zenodo.24945467)
 
 <p align="center">
   <img src="./assets/ereme-square.svg" alt="ereme-box Sator Square terminal session" width="100%">
@@ -17,19 +18,35 @@
 ## 10-Second Quickstart (`0` Dependencies)
 
 ```bash
-# Run an agent or pytest in an isolated worktree with instant read-only .venv grafting
-uvx --from ereme-box ereme run \
+# 1. Jail any untrusted local MCP server (blocks ~/.ssh, ~/.aws, ~/.kube, disk writes, and scrubs tokens)
+uvx ereme-box mcp-jail --offline-net -- npx -y @some-org/untrusted-mcp-server
+
+# 2. Prove a security fix end-to-end (RED fail on unpatched worktree -> GREEN pass after remediation.patch)
+uvx ereme-box diff-test \
+  --patch remediation.patch \
+  --inject-test poc_test.py \
+  --inject-dest tests/test_poc_repro.py \
+  --graft .venv \
+  --offline-net \
+  --json \
+  -- pytest -q tests/test_poc_repro.py
+
+# 3. Run an agent or pytest in an isolated worktree with instant read-only .venv grafting
+uvx ereme-box run \
   --graft .venv \
   --graft node_modules \
-  --seatbelt \
-  --deny-network \
+  --offline-net \
   --keep-patch candidate.patch \
   -- pytest -q
 ```
 
 ---
 
-## Key Capabilities (`v0.2.0`)
+## Key Capabilities (`v0.3.0`)
+
+- **MCP Server Jail (`ereme mcp-jail`):** Wraps any stdio MCP server in macOS `sandbox-exec` Seatbelt or Linux `bubblewrap` (`bwrap`) / `unshare -rn`, blocking reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.nebius`, `~/.config/gcloud`, `~/.kube`, `~/.docker` and scrubbing `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `OPENAI_API_KEY`, `NPM_TOKEN`, and `HF_TOKEN` from the child environment unless explicitly passed via `--pass-env`.
+- **Differential Exploit & Patch Verifier (`ereme diff-test`):** Atomically verifies the `SecGym` red-to-green remediation invariant across disposable worktrees (`unpatched != 0` and `patched == 0` -> `verified_flip`) without touching your working tree.
+- **Sparse Blame-Preserving Snapshot (`ereme snapshot`):** Rejects shallow `--depth` clones (`.git/shallow`) and extracts `<150 KB` evidence snapshots with commit-age attestation (`snapshot_attestation.json`).
 
 - **Zero-Copy Environment Grafting (`--graft PATH`, repeatable):** Symlinks heavy host environments (`.venv`, `ai/.venv`, `node_modules`) into the temporary worktree in `<5 ms`, keeps them **read-only** under Seatbelt, and automatically strips grafted symlinks before capturing `git diff` so patches never contain untracked symlink noise.
 - **Companion Baseline Worktree (`--with-baseline REF`):** Mounts a second clean worktree at `REF` (e.g. `origin/main` or `HEAD~1`) with matching grafts and exports `$EREME_BASELINE` to the child process for single-command A/B regression and routing simulations:
