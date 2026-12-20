@@ -13,6 +13,12 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from ereme_box.runners import (
+    SUPPORTED_LANGS,
+    detect_language,
+    run_language_test,
+)
+
 SECRET_SUBPATHS = (
     ".ssh",
     ".aws",
@@ -313,6 +319,7 @@ def diff_test_patch(
     offline_net: bool = False,
     use_seatbelt: bool = False,
     timeout: float = 300.0,
+    lang: str = "",
 ) -> DiffTestResult:
     t0 = time.monotonic()
     repo = repo_dir.resolve()
@@ -366,24 +373,71 @@ def diff_test_patch(
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(inject_src, dest)
 
-            exec_argv = wrap_sandbox_command(
-                list(argv),
-                allow_write_dirs=[wt, tmp_root],
-                sb_file=sb_file,
-                use_sandbox=use_seatbelt or offline_net,
-                deny_network=offline_net,
-                protect_secrets=True,
-            )
-            env = {**os.environ, "EREME_BOX": "1", "TMPDIR": str(tmp_root)}
-            proc = subprocess.run(
-                exec_argv,
-                cwd=str(wt),
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=env,
-            )
-            return proc.returncode, proc.stdout, proc.stderr, False
+            if argv:
+                exec_argv = wrap_sandbox_command(
+                    list(argv),
+                    allow_write_dirs=[wt, tmp_root],
+                    sb_file=sb_file,
+                    use_sandbox=use_seatbelt or offline_net,
+                    deny_network=offline_net,
+                    protect_secrets=True,
+                )
+                env = {**os.environ, "EREME_BOX": "1", "TMPDIR": str(tmp_root)}
+                proc = subprocess.run(
+                    exec_argv,
+                    cwd=str(wt),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    env=env,
+                )
+                return proc.returncode, proc.stdout, proc.stderr, False
+
+            if lang and inject_rel is not None:
+                resolved_lang = (
+                    detect_language(wt, inject_rel)
+                    if lang == "auto"
+                    else lang.lower()
+                )
+
+                def _runner_exec(
+                    cmd_argv: list[str],
+                    cwd: Path,
+                    extra_env: dict[str, str] | None = None,
+                ) -> tuple[int, str, str]:
+                    wrapped = wrap_sandbox_command(
+                        list(cmd_argv),
+                        allow_write_dirs=[wt, tmp_root],
+                        sb_file=sb_file,
+                        use_sandbox=use_seatbelt or offline_net,
+                        deny_network=offline_net,
+                        protect_secrets=True,
+                    )
+                    run_env = {
+                        **os.environ,
+                        "EREME_BOX": "1",
+                        "TMPDIR": str(tmp_root),
+                        **(extra_env or {}),
+                    }
+                    rproc = subprocess.run(
+                        wrapped,
+                        cwd=str(cwd),
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        env=run_env,
+                    )
+                    return rproc.returncode, rproc.stdout, rproc.stderr
+
+                try:
+                    rc, out, err = run_language_test(
+                        wt, resolved_lang, inject_rel, _runner_exec
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    return 2, "", f"runner error: {exc}"
+                return rc, out, err, False
+
+            return 2, "", "no command or runner language provided", False
         finally:
             subprocess.run(
                 ["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)],
@@ -685,6 +739,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Enforce write confinement (macOS Seatbelt / Linux bwrap)",
     )
     diff_p.add_argument(
+        "--lang",
+        choices=list(SUPPORTED_LANGS),
+        default=None,
+        help="Auto-detect or select built-in 6-language test runner when no command is given after --",
+    )
+    diff_p.add_argument(
         "--timeout",
         type=float,
         default=300.0,
@@ -805,10 +865,14 @@ def main(argv: list[str] | None = None) -> int:
         cmd = list(args.command)
         if cmd and cmd[0] == "--":
             cmd = cmd[1:]
+        run_lang = ""
         if not cmd:
-            diff_p.error(
-                "Provide a command after `--`, e.g.: ereme diff-test --patch fix.diff -- pytest -q"
-            )
+            if args.lang and args.inject_test and args.inject_dest:
+                run_lang = args.lang
+            else:
+                diff_p.error(
+                    "Provide a command after `--`, e.g.: ereme diff-test --patch fix.diff -- pytest -q"
+                )
         res = diff_test_patch(
             Path(args.repo),
             Path(args.patch),
@@ -820,6 +884,7 @@ def main(argv: list[str] | None = None) -> int:
             offline_net=args.offline_net,
             use_seatbelt=args.seatbelt,
             timeout=args.timeout,
+            lang=run_lang,
         )
         if args.json:
             print(json.dumps(asdict(res), indent=2))

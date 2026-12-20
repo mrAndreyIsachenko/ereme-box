@@ -6,6 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](./pyproject.toml)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-success.svg)](./pyproject.toml)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24945467.svg)](https://doi.org/10.5281/zenodo.24945467)
+[![Stratified-72 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25465508.svg)](https://doi.org/10.5281/zenodo.25465508)
 
 <p align="center">
   <img src="./assets/ereme-square.svg" alt="ereme-box Sator Square terminal session" width="100%">
@@ -31,6 +32,15 @@ uvx ereme-box diff-test \
   --json \
   -- pytest -q tests/test_poc_repro.py
 
+# 2b. Auto-detect the language and run the built-in 6-language test runner
+uvx ereme-box diff-test \
+  --patch remediation.patch \
+  --inject-test poc_test.rs \
+  --inject-dest tests/poc_test.rs \
+  --lang auto \
+  --offline-net \
+  --json
+
 # 3. Run an agent or pytest in an isolated worktree with instant read-only .venv grafting
 uvx ereme-box run \
   --graft .venv \
@@ -42,10 +52,15 @@ uvx ereme-box run \
 
 ---
 
-## Key Capabilities (`v0.3.0`)
+## Key Capabilities (`v0.3.1`)
 
 - **MCP Server Jail (`ereme mcp-jail`):** Wraps any stdio MCP server in macOS `sandbox-exec` Seatbelt or Linux `bubblewrap` (`bwrap`) / `unshare -rn`, blocking reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.nebius`, `~/.config/gcloud`, `~/.kube`, `~/.docker` and scrubbing `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `OPENAI_API_KEY`, `NPM_TOKEN`, and `HF_TOKEN` from the child environment unless explicitly passed via `--pass-env`.
-- **Differential Exploit & Patch Verifier (`ereme diff-test`):** Atomically verifies the `SecGym` red-to-green remediation invariant across disposable worktrees (`unpatched != 0` and `patched == 0` -> `verified_flip`) without touching your working tree.
+- **Differential Exploit & Patch Verifier (`ereme diff-test`):** Atomically verifies the `SecGym` red-to-green remediation invariant across disposable worktrees (`unpatched != 0` and `patched == 0` -> `verified_flip`) without touching your working tree. `--lang auto` detects the injected test and selects one of the built-in 6-ecosystem runners:
+  - **`rust`:** Enables `profile.test.debug-assertions=false`, retries with `RUSTUP_TOOLCHAIN=stable`, and strips `#[cfg(feature)]` gates.
+  - **`csharp`:** Ranks unit projects automatically and supports `TUnit` `--treenode-filter`.
+  - **`solidity`:** Provides a legacy `<0.6.2` `solc` log shim and ephemeral Hardhat/Truffle `foundry.toml` remappings.
+  - **`go`:** Dynamically matches `func Test*` names and passes them via `-run`.
+  - **`python`** and **`typescript`:** Built-in runners for Python and TypeScript tests.
 - **Sparse Blame-Preserving Snapshot (`ereme snapshot`):** Rejects shallow `--depth` clones (`.git/shallow`) and extracts `<150 KB` evidence snapshots with commit-age attestation (`snapshot_attestation.json`).
 
 - **Zero-Copy Environment Grafting (`--graft PATH`, repeatable):** Symlinks heavy host environments (`.venv`, `ai/.venv`, `node_modules`) into the temporary worktree in `<5 ms`, keeps them **read-only** under Seatbelt, and automatically strips grafted symlinks before capturing `git diff` so patches never contain untracked symlink noise.
