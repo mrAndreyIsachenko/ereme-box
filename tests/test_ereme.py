@@ -1,21 +1,38 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
 
-from ereme_box.cli import build_seatbelt_profile, main, run_in_ephemeral_worktree
+import pytest
+
+from ereme_box.cli import (
+    build_seatbelt_profile,
+    diff_test_patch,
+    extract_repo_snapshot,
+    main,
+    run_in_ephemeral_worktree,
+)
 
 HOME = Path.home()
 
 
 def _init_repo(path: Path) -> None:
-    subprocess.run(["git", "init", "-b", "main", str(path)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(
+        ["git", "init", "-b", "main", str(path)], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "-C", str(path), "config", "user.email", "test@example.com"], check=True
+    )
     subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True)
     (path / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(path), "add", "app.py"], check=True)
-    subprocess.run(["git", "-C", str(path), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(path), "commit", "-m", "init"],
+        check=True,
+        capture_output=True,
+    )
 
 
 def test_seatbelt_profile_generation(tmp_path: Path) -> None:
@@ -32,7 +49,11 @@ def test_ephemeral_worktree_isolates_main_checkout(tmp_path: Path) -> None:
 
     res = run_in_ephemeral_worktree(
         repo,
-        [sys.executable, "-c", "from pathlib import Path; Path('app.py').write_text('VALUE = 2\\n')"],
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; Path('app.py').write_text('VALUE = 2\\n')",
+        ],
     )
     assert res.exit_code == 0
     assert res.changed_files == ["app.py"]
@@ -41,7 +62,19 @@ def test_ephemeral_worktree_isolates_main_checkout(tmp_path: Path) -> None:
     assert (repo / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
 
     patch_out = tmp_path / "out.patch"
-    rc = main(["run", "-d", str(repo), "--keep-patch", str(patch_out), "--", sys.executable, "-c", "open('app.py','w').write('VALUE = 3\\n')"])
+    rc = main(
+        [
+            "run",
+            "-d",
+            str(repo),
+            "--keep-patch",
+            str(patch_out),
+            "--",
+            sys.executable,
+            "-c",
+            "open('app.py','w').write('VALUE = 3\\n')",
+        ]
+    )
     assert rc == 0
     assert "+VALUE = 3" in patch_out.read_text(encoding="utf-8")
 
@@ -97,12 +130,13 @@ def test_graft_rejects_unsafe_paths(tmp_path: Path) -> None:
 
     for bad in [str(tmp_path), "../outside"]:
         try:
-            run_in_ephemeral_worktree(repo, [sys.executable, "-c", ""], graft_paths=[bad])
+            run_in_ephemeral_worktree(
+                repo, [sys.executable, "-c", ""], graft_paths=[bad]
+            )
         except ValueError:
             pass
         else:
             raise AssertionError(f"Expected ValueError for graft path {bad!r}")
-
 
 
 def test_with_baseline_exports_companion_worktree(tmp_path: Path) -> None:
@@ -110,7 +144,11 @@ def test_with_baseline_exports_companion_worktree(tmp_path: Path) -> None:
     repo.mkdir()
     _init_repo(repo)
     (repo / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "commit", "-am", "second"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-am", "second"],
+        check=True,
+        capture_output=True,
+    )
 
     script = (
         "import os, pathlib\n"
@@ -132,3 +170,239 @@ def test_with_baseline_exports_companion_worktree(tmp_path: Path) -> None:
     assert not Path(res.worktree_dir).exists()
     # Main checkout remains untouched.
     assert (repo / "app.py").read_text(encoding="utf-8") == "VALUE = 2\n"
+
+
+def test_diff_test_verdicts_and_cli(tmp_path: Path, capsys) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+
+    good_patch = tmp_path / "good.patch"
+    good_patch.write_text(
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-VALUE = 1\n"
+        "+VALUE = 2\n",
+        encoding="utf-8",
+    )
+    incomplete_patch = tmp_path / "incomplete.patch"
+    incomplete_patch.write_text(
+        "diff --git a/note.txt b/note.txt\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/note.txt\n"
+        "@@ -0,0 +1 @@\n"
+        "+does not fix the reproducer\n",
+        encoding="utf-8",
+    )
+    bad_patch = tmp_path / "bad.patch"
+    bad_patch.write_text("this is not a unified diff\n", encoding="utf-8")
+    repro = tmp_path / "test_repro.py"
+    repro.write_text(
+        "from app import VALUE\nassert VALUE == 2, VALUE\n",
+        encoding="utf-8",
+    )
+
+    capsys.readouterr()
+    rc = main(
+        [
+            "diff-test",
+            "-d",
+            str(repo),
+            "--patch",
+            str(good_patch),
+            "--json",
+            "--",
+            sys.executable,
+            "-c",
+            "pass",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert payload["verdict"] == "unpatched_did_not_fail"
+    assert payload["unpatched_exit_code"] == 0
+
+    res = diff_test_patch(
+        repo,
+        bad_patch,
+        [sys.executable, "-c", "raise SystemExit(1)"],
+        timeout=30,
+    )
+    assert res.passed is False
+    assert res.verdict == "patch_apply_failed"
+    assert res.unpatched_exit_code != 0
+
+    res = diff_test_patch(
+        repo,
+        incomplete_patch,
+        [sys.executable, "test_repro.py"],
+        inject_test=repro,
+        inject_dest="test_repro.py",
+        timeout=30,
+    )
+    assert res.passed is False
+    assert res.verdict == "patched_still_fails"
+    assert res.unpatched_exit_code != 0
+    assert res.patched_exit_code != 0
+
+    capsys.readouterr()
+    rc = main(
+        [
+            "diff-test",
+            "-d",
+            str(repo),
+            "--patch",
+            str(good_patch),
+            "--inject-test",
+            str(repro),
+            "--inject-dest",
+            "test_repro.py",
+            "--json",
+            "--",
+            sys.executable,
+            "test_repro.py",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["verdict"] == "verified_flip"
+    assert payload["unpatched_exit_code"] != 0
+    assert payload["patched_exit_code"] == 0
+    assert (repo / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert not (repo / "test_repro.py").exists()
+
+
+def test_mcp_jail_dry_run(monkeypatch, capsys) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test_secret")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws_test_secret")
+    capsys.readouterr()
+    rc = main(
+        [
+            "mcp-jail",
+            "--dry-run",
+            "--pass-env",
+            "AWS_SECRET_ACCESS_KEY",
+            "--",
+            sys.executable,
+            "-c",
+            "print('ok')",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert "GITHUB_TOKEN" in payload["scrubbed_env_keys"]
+    assert "AWS_SECRET_ACCESS_KEY" not in payload["scrubbed_env_keys"]
+    assert payload["wrapped_argv"][-3:] == [sys.executable, "-c", "print('ok')"]
+
+
+def test_mcp_jail_live_scrubs_secrets_and_preserves_pass_env(
+    monkeypatch, capfd
+) -> None:
+    # Avoid nested sandbox-exec failures in restricted CI runners; env scrubbing and
+    # native stdio inheritance are what this test verifies.
+    import shutil as _shutil
+
+    real_which = _shutil.which
+    monkeypatch.setattr(
+        "ereme_box.cli.shutil.which",
+        lambda name: None if name == "sandbox-exec" else real_which(name),
+    )
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_test_secret")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws_test_secret")
+    script = (
+        "import json, os\n"
+        "print(json.dumps({"
+        "'GITHUB_TOKEN': os.environ.get('GITHUB_TOKEN'), "
+        "'AWS_SECRET_ACCESS_KEY': os.environ.get('AWS_SECRET_ACCESS_KEY'), "
+        "'EREME_MCP_JAIL': os.environ.get('EREME_MCP_JAIL')}))\n"
+    )
+    capfd.readouterr()
+    rc = main(
+        [
+            "mcp-jail",
+            "--pass-env",
+            "AWS_SECRET_ACCESS_KEY",
+            "--",
+            sys.executable,
+            "-c",
+            script,
+        ]
+    )
+    out, err = capfd.readouterr()
+    assert rc == 0, err
+    lines = [ln for ln in out.splitlines() if ln.strip()]
+    payload = json.loads(lines[-1])
+    assert payload["GITHUB_TOKEN"] is None
+    assert payload["AWS_SECRET_ACCESS_KEY"] == "aws_test_secret"
+    assert payload["EREME_MCP_JAIL"] == "1"
+
+
+def test_extract_repo_snapshot_and_cli(tmp_path: Path, capsys) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    head_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    out = tmp_path / "snapshot"
+    att = extract_repo_snapshot(repo, ["app.py"], out)
+    assert att["schema"] == "ereme.snapshot.v1"
+    assert att["head_sha"] == head_sha
+    assert att["is_shallow"] is False
+    assert att["total_bytes"] == len(b"VALUE = 1\n")
+    assert att["max_bytes"] == 153600
+    assert att["files"][0]["path"] == "app.py"
+    assert att["files"][0]["bytes"] == len(b"VALUE = 1\n")
+    assert att["files"][0]["age_days"] >= 0
+    assert att["min_age_days"] >= 0
+    assert att["within_age_window"] is True
+    assert (out / "files" / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+    on_disk = json.loads(
+        (out / "snapshot_attestation.json").read_text(encoding="utf-8")
+    )
+    assert on_disk == att
+
+    with pytest.raises(ValueError, match="max_bytes"):
+        extract_repo_snapshot(repo, ["app.py"], tmp_path / "too_big", max_bytes=5)
+
+    shallow_repo = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "--depth", "1", repo.as_uri(), str(shallow_repo)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert (shallow_repo / ".git" / "shallow").exists()
+    with pytest.raises(ValueError, match="Shallow clone detected"):
+        extract_repo_snapshot(shallow_repo, ["app.py"], tmp_path / "shallow_snapshot")
+
+    capsys.readouterr()
+    cli_out = tmp_path / "cli_snapshot"
+    rc = main(
+        [
+            "snapshot",
+            "-d",
+            str(repo),
+            "--out",
+            str(cli_out),
+            "--file",
+            "app.py",
+            "--max-age-days",
+            "14",
+            "--max-bytes",
+            "153600",
+            "--json",
+        ]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["schema"] == "ereme.snapshot.v1"
+    assert (cli_out / "snapshot_attestation.json").is_file()
+    assert (cli_out / "files" / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
