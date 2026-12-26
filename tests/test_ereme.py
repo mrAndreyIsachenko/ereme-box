@@ -340,6 +340,60 @@ def test_mcp_jail_live_scrubs_secrets_and_preserves_pass_env(
     assert payload["EREME_MCP_JAIL"] == "1"
 
 
+def test_run_and_diff_test_scrub_sensitive_env_by_default(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_repo(repo)
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_secret")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-secret")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws_secret")
+
+    probe = (
+        "import json, os\n"
+        "print(json.dumps({"
+        "'GH': os.environ.get('GITHUB_TOKEN'),"
+        "'OR': os.environ.get('OPENROUTER_API_KEY'),"
+        "'AWS': os.environ.get('AWS_SECRET_ACCESS_KEY')}))\n"
+    )
+    res_default = run_in_ephemeral_worktree(repo, [sys.executable, "-c", probe])
+    assert res_default.exit_code == 0
+    assert json.loads(res_default.stdout.strip()) == {"GH": None, "OR": None, "AWS": None}
+
+    res_pass = run_in_ephemeral_worktree(
+        repo,
+        [sys.executable, "-c", probe],
+        pass_env=["AWS_SECRET_ACCESS_KEY"],
+    )
+    assert json.loads(res_pass.stdout.strip()) == {
+        "GH": None,
+        "OR": None,
+        "AWS": "aws_secret",
+    }
+
+    patch = tmp_path / "fix.patch"
+    patch.write_text(
+        "diff --git a/app.py b/app.py\n"
+        "--- a/app.py\n"
+        "+++ b/app.py\n"
+        "@@ -1 +1 @@\n"
+        "-VALUE = 1\n"
+        "+VALUE = 2\n",
+        encoding="utf-8",
+    )
+    diff_script = (
+        "import os\n"
+        "from app import VALUE\n"
+        "assert os.environ.get('GITHUB_TOKEN') is None\n"
+        "assert os.environ.get('OPENROUTER_API_KEY') is None\n"
+        "assert VALUE == 2\n"
+    )
+    dres = diff_test_patch(repo, patch, [sys.executable, "-c", diff_script], timeout=30)
+    assert dres.passed is True
+    assert dres.verdict == "verified_flip"
+
+
 def test_extract_repo_snapshot_and_cli(tmp_path: Path, capsys) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
