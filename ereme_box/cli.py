@@ -40,8 +40,24 @@ SENSITIVE_ENV_KEYS = (
     "NPM_TOKEN",
     "PYPI_API_TOKEN",
     "HF_TOKEN",
+    "TENET_AUDIT_API_KEY",
+    "TENET_GITHUB_TOKEN",
 )
 _UNSHARE_NET_SUPPORTED: bool | None = None
+
+
+def _scrub_sensitive_env(
+    base_env: dict[str, str] | os._Environ[str],
+    *,
+    pass_env: list[str] | None = None,
+    enabled: bool = True,
+) -> tuple[dict[str, str], list[str]]:
+    env = dict(base_env)
+    allowed = set(pass_env or [])
+    scrubbed = [k for k in SENSITIVE_ENV_KEYS if enabled and k in env and k not in allowed]
+    for k in scrubbed:
+        env.pop(k, None)
+    return env, scrubbed
 
 
 def build_seatbelt_profile(
@@ -183,6 +199,7 @@ def run_in_ephemeral_worktree(
     deny_network: bool = False,
     offline_net: bool = False,
     protect_secrets: bool = True,
+    pass_env: list[str] | None = None,
     timeout: float = 300.0,
 ) -> BoxResult:
     repo = repo_dir.resolve()
@@ -231,7 +248,8 @@ def run_in_ephemeral_worktree(
             protect_secrets=protect_secrets,
         )
 
-        env = {**os.environ, "EREME_BOX": "1", "TMPDIR": str(tmp_root)}
+        base_env, _ = _scrub_sensitive_env(os.environ, pass_env=pass_env, enabled=protect_secrets)
+        env = {**base_env, "EREME_BOX": "1", "TMPDIR": str(tmp_root)}
         if baseline_dir is not None:
             env["EREME_BASELINE"] = str(baseline_dir)
 
@@ -318,6 +336,7 @@ def diff_test_patch(
     graft_paths: list[str] | None = None,
     offline_net: bool = False,
     use_seatbelt: bool = False,
+    pass_env: list[str] | None = None,
     timeout: float = 300.0,
     lang: str = "",
 ) -> DiffTestResult:
@@ -382,7 +401,8 @@ def diff_test_patch(
                     deny_network=offline_net,
                     protect_secrets=True,
                 )
-                env = {**os.environ, "EREME_BOX": "1", "TMPDIR": str(tmp_root)}
+                base_env, _ = _scrub_sensitive_env(os.environ, pass_env=pass_env)
+                env = {**base_env, "EREME_BOX": "1", "TMPDIR": str(tmp_root)}
                 proc = subprocess.run(
                     exec_argv,
                     cwd=str(wt),
@@ -413,8 +433,9 @@ def diff_test_patch(
                         deny_network=offline_net,
                         protect_secrets=True,
                     )
+                    base_env, _ = _scrub_sensitive_env(os.environ, pass_env=pass_env)
                     run_env = {
-                        **os.environ,
+                        **base_env,
                         "EREME_BOX": "1",
                         "TMPDIR": str(tmp_root),
                         **(extra_env or {}),
@@ -507,13 +528,7 @@ def build_mcp_jail_plan(
     pass_env: list[str] | None = None,
 ) -> tuple[list[str], dict[str, str], list[str], Path]:
     tmp_root = Path(tempfile.mkdtemp(prefix="ereme-mcp-"))
-    allowed_env = set(pass_env or [])
-    env = dict(os.environ)
-    scrubbed_keys: list[str] = []
-    for key in SENSITIVE_ENV_KEYS:
-        if key in env and key not in allowed_env:
-            env.pop(key)
-            scrubbed_keys.append(key)
+    env, scrubbed_keys = _scrub_sensitive_env(os.environ, pass_env=pass_env)
     env["EREME_MCP_JAIL"] = "1"
     wrapped_argv = wrap_sandbox_command(
         list(argv),
