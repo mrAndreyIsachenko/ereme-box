@@ -160,9 +160,10 @@ def test_cli_diff_test_lang_auto_end_to_end(tmp_path, capsys):
         '[tool.pytest.ini_options]\npythonpath = ["."]\n'
     )
     (repo / "calc.py").write_text("def divide(a, b):\n    return a // b\n")
-    git = lambda *args: subprocess.run(
-        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
-    )
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+        )
     git("init")
     git("config", "user.email", "test@example.com")
     git("config", "user.name", "Test")

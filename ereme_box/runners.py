@@ -5,8 +5,8 @@ import os
 import re
 import shutil
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 SUPPORTED_LANGS = ("auto", "rust", "csharp", "solidity", "go", "python", "typescript")
 RunCmd = Callable[[list[str], Path, dict[str, str] | None], tuple[int, str, str]]

@@ -9,8 +9,6 @@ import threading
 import time
 from pathlib import Path
 
-import pytest
-
 from ereme_box.cli import (
     build_linux_bwrap_argv,
     make_sandbox_preexec_fn,
