@@ -498,7 +498,7 @@ def run_in_ephemeral_worktree(
         capture_output=True,
         text=True,
     )
-    if baseline_dir is not None:
+    if baseline_dir is not None and baseline_ref is not None:
         subprocess.run(
             [
                 "git",
@@ -786,7 +786,7 @@ def diff_test_patch(
                         wt, resolved_lang, inject_rel, _runner_exec
                     )
                 except Exception as exc:  # noqa: BLE001
-                    return 2, "", f"runner error: {exc}"
+                    return 2, "", f"runner error: {exc}", False
                 return rc, out, err, False
 
             return 2, "", "no command or runner language provided", False
