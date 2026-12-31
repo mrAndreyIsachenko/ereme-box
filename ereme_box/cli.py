@@ -27,6 +27,30 @@ SECRET_SUBPATHS = (
     ".config/gcloud",
     ".kube",
     ".docker",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+)
+SENSITIVE_KERNEL_DIRS = (
+    "/sys/firmware",
+    "/sys/kernel/debug",
+    "/sys/kernel/security",
+    "/proc/acpi",
+    "/proc/scsi",
+)
+SENSITIVE_KERNEL_FILES = (
+    "/proc/kcore",
+    "/proc/kallsyms",
+    "/proc/keys",
+    "/proc/timer_list",
+    "/proc/sysrq-trigger",
+)
+GPU_DEVICE_NAMES = (
+    "nvidiactl",
+    "nvidia-uvm",
+    "nvidia-uvm-tools",
+    "nvidia-modeset",
+    "dri",
 )
 SENSITIVE_ENV_KEYS = (
     "AWS_SECRET_ACCESS_KEY",
@@ -44,6 +68,71 @@ SENSITIVE_ENV_KEYS = (
     "TENET_GITHUB_TOKEN",
 )
 _UNSHARE_NET_SUPPORTED: bool | None = None
+_SANDBOX_PROBE_CACHE: dict[tuple[str, str | None, str | None, bool], str] = {}
+
+
+def reset_sandbox_probe_cache() -> None:
+    _SANDBOX_PROBE_CACHE.clear()
+
+
+def probe_sandbox_backend(*, deny_network: bool = False) -> str:
+    key = (
+        sys.platform,
+        shutil.which("sandbox-exec"),
+        shutil.which("bwrap"),
+        deny_network,
+    )
+    cached = _SANDBOX_PROBE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    backend = "none"
+    if sys.platform == "darwin" and key[1]:
+        try:
+            probe = subprocess.run(
+                ["sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+            )
+            if probe.returncode == 0:
+                backend = "seatbelt"
+        except (OSError, subprocess.TimeoutExpired):
+            backend = "none"
+    elif sys.platform.startswith("linux") and key[2]:
+        probe_argv = [
+            "bwrap",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            *(["--unshare-net"] if deny_network else []),
+            "--die-with-parent",
+            "--",
+            "/bin/true",
+        ]
+        try:
+            probe = subprocess.run(
+                probe_argv,
+                capture_output=True,
+                text=True,
+                timeout=1.0,
+            )
+            if probe.returncode == 0:
+                backend = "bwrap"
+        except (OSError, subprocess.TimeoutExpired):
+            backend = "none"
+
+    _SANDBOX_PROBE_CACHE[key] = backend
+    return backend
 
 
 def _scrub_sensitive_env(
@@ -60,10 +149,53 @@ def _scrub_sensitive_env(
     return env, scrubbed
 
 
+def build_isolated_cache_env(cache_root: Path, base_env: dict[str, str]) -> dict[str, str]:
+    """Create isolated build/test cache dirs under cache_root and return an overlaid env."""
+    cache_root = Path(cache_root)
+    subdirs = (
+        "pycache",
+        "pytest_cache",
+        "uv_cache",
+        "gocache",
+        "cargo_target",
+        "npm_cache",
+        "xdg_cache",
+    )
+    for name in subdirs:
+        (cache_root / name).mkdir(parents=True, exist_ok=True)
+    env = dict(base_env)
+    env.update(
+        {
+            "GIT_OPTIONAL_LOCKS": "0",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPYCACHEPREFIX": str(cache_root / "pycache"),
+            "UV_CACHE_DIR": str(cache_root / "uv_cache"),
+            "GOCACHE": str(cache_root / "gocache"),
+            "CARGO_TARGET_DIR": str(cache_root / "cargo_target"),
+            "NPM_CONFIG_CACHE": str(cache_root / "npm_cache"),
+            "XDG_CACHE_HOME": str(cache_root / "xdg_cache"),
+        }
+    )
+    existing_addopts = env.get("PYTEST_ADDOPTS", "")
+    addition = f"-o cache_dir={cache_root / 'pytest_cache'}"
+    if addition not in existing_addopts:
+        env["PYTEST_ADDOPTS"] = (
+            f"{existing_addopts} {addition}".strip() if existing_addopts else addition
+        )
+    return env
+
+
+def _sb_escape(value: str) -> str:
+    return value.replace('"', '\\"')
+
+
 def build_seatbelt_profile(
     allow_write_dirs: list[Path],
     deny_network: bool = False,
     protect_secrets: bool = True,
+    *,
+    home_dir: Path | None = None,
+    read_only_dirs: list[Path] | None = None,
 ) -> str:
     """Build a macOS sandbox-exec SBPL profile restricting file writes to specific directories."""
     lines = [
@@ -73,18 +205,120 @@ def build_seatbelt_profile(
         '(allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty"))',
         '(allow file-write* (subpath "/private/tmp") (subpath "/tmp") (subpath "/private/var/folders"))',
     ]
+    allowed_resolved = {str(path.resolve()) for path in allow_write_dirs}
     for path in allow_write_dirs:
-        resolved = str(path.resolve()).replace('"', '\\"')
-        lines.append(f'(allow file-write* (subpath "{resolved}"))')
+        seen: list[str] = []
+        for candidate in (os.path.abspath(str(path)), str(path.resolve())):
+            if candidate not in seen:
+                seen.append(candidate)
+        for candidate in seen:
+            lines.append(f'(allow file-write* (subpath "{_sb_escape(candidate)}"))')
+    for ro_path in read_only_dirs or []:
+        if str(ro_path.resolve()) in allowed_resolved:
+            continue
+        for candidate in dict.fromkeys(
+            (os.path.abspath(str(ro_path)), str(ro_path.resolve()))
+        ):
+            lines.append(
+                f'(deny file-write* (literal "{_sb_escape(candidate)}") '
+                f'(subpath "{_sb_escape(candidate)}"))'
+            )
     if deny_network:
         lines.append("(deny network*)")
-        lines.append('(allow network* (local ip "localhost:*"))')
+        lines.append('(allow network-inbound (local ip "localhost:*"))')
+        lines.append('(allow network-outbound (remote ip "localhost:*"))')
+        lines.append("(allow network* (local unix))")
+        for path in allow_write_dirs:
+            for candidate in dict.fromkeys((os.path.abspath(str(path)), str(path.resolve()))):
+                lines.append(f'(allow network-outbound (subpath "{_sb_escape(candidate)}"))')
+                lines.append(f'(allow network-inbound (subpath "{_sb_escape(candidate)}"))')
     if protect_secrets:
-        home = Path.home()
+        home = home_dir or Path.home()
         for rel in SECRET_SUBPATHS:
-            secret = str((home / rel).resolve()).replace('"', '\\"')
-            lines.append(f'(deny file-read* (subpath "{secret}"))')
+            raw = home / rel
+            prefixes: list[str] = []
+            for candidate in (os.path.abspath(str(raw)), str(raw.resolve())):
+                if candidate not in prefixes:
+                    prefixes.append(candidate)
+            for prefix in prefixes:
+                lines.append(
+                    f'(deny file-read* (literal "{_sb_escape(prefix)}") '
+                    f'(subpath "{_sb_escape(prefix)}"))'
+                )
+            resolved = str(raw.resolve())
+            lines.append(f'(deny file-read* (subpath "{_sb_escape(resolved)}"))')
     return "\n".join(lines) + "\n"
+
+
+def build_linux_bwrap_argv(
+    argv: list[str],
+    *,
+    allow_write_dirs: list[Path],
+    deny_network: bool,
+    protect_secrets: bool,
+    gpu_passthrough: bool = False,
+    home_dir: Path | None = None,
+    dev_root: Path = Path("/dev"),
+    kernel_dirs: tuple[str, ...] = SENSITIVE_KERNEL_DIRS,
+    kernel_files: tuple[str, ...] = SENSITIVE_KERNEL_FILES,
+    read_only_dirs: list[Path] | None = None,
+) -> list[str]:
+    cmd = [
+        "bwrap",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+    ]
+    if deny_network:
+        cmd.append("--unshare-net")
+    if gpu_passthrough and dev_root.is_dir():
+        for node in sorted(dev_root.iterdir()):
+            name = node.name
+            is_gpu = name in GPU_DEVICE_NAMES or (
+                name.startswith("nvidia") and name[len("nvidia"):].isdigit()
+            )
+            if is_gpu:
+                cmd.extend(["--dev-bind", str(node), f"/dev/{name}"])
+    allowed_resolved = {str(directory.resolve()) for directory in allow_write_dirs}
+    for directory in allow_write_dirs:
+        if directory.exists():
+            resolved = str(directory.resolve())
+            cmd.extend(["--bind", resolved, resolved])
+    for ro_path in read_only_dirs or []:
+        if not ro_path.exists():
+            continue
+        resolved = str(ro_path.resolve())
+        if resolved in allowed_resolved:
+            continue
+        cmd.extend(["--ro-bind", resolved, resolved])
+    if protect_secrets:
+        home = home_dir or Path.home()
+        for rel in SECRET_SUBPATHS:
+            secret_path = home / rel
+            if secret_path.is_dir():
+                cmd.extend(["--tmpfs", str(secret_path.resolve())])
+            elif secret_path.is_file():
+                cmd.extend(["--ro-bind", "/dev/null", str(secret_path.resolve())])
+    for directory in kernel_dirs:
+        kernel_dir = Path(directory)
+        if kernel_dir.is_dir():
+            cmd.extend(["--tmpfs", str(kernel_dir.resolve())])
+    for filename in kernel_files:
+        kernel_file = Path(filename)
+        if kernel_file.is_file():
+            cmd.extend(["--ro-bind", "/dev/null", str(kernel_file.resolve())])
+    cmd.extend(["--", *argv])
+    return cmd
 
 
 def wrap_sandbox_command(
@@ -95,64 +329,95 @@ def wrap_sandbox_command(
     use_sandbox: bool,
     deny_network: bool,
     protect_secrets: bool,
+    require_sandbox: bool = False,
+    gpu_passthrough: bool = False,
+    home_dir: Path | None = None,
+    dev_root: Path = Path("/dev"),
+    read_only_dirs: list[Path] | None = None,
 ) -> list[str]:
     global _UNSHARE_NET_SUPPORTED
 
-    if not use_sandbox and not deny_network:
+    if not use_sandbox and not deny_network and not require_sandbox:
         return list(argv)
 
-    if sys.platform == "darwin" and shutil.which("sandbox-exec"):
+    backend = probe_sandbox_backend(deny_network=deny_network)
+    if backend == "seatbelt":
         sb_file.write_text(
             build_seatbelt_profile(
                 allow_write_dirs,
                 deny_network=deny_network,
                 protect_secrets=protect_secrets,
+                home_dir=home_dir,
+                read_only_dirs=read_only_dirs,
             ),
             encoding="utf-8",
         )
         return ["sandbox-exec", "-f", str(sb_file), *argv]
 
-    if sys.platform.startswith("linux"):
-        if shutil.which("bwrap"):
-            cmd = [
-                "bwrap",
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--tmpfs",
-                "/tmp",
-            ]
-            for directory in allow_write_dirs:
-                if directory.exists():
-                    resolved = str(directory.resolve())
-                    cmd.extend(["--bind", resolved, resolved])
-            if protect_secrets:
-                home = Path.home()
-                for rel in SECRET_SUBPATHS:
-                    secret_path = home / rel
-                    if secret_path.exists():
-                        cmd.extend(["--tmpfs", str(secret_path.resolve())])
-            if deny_network:
-                cmd.append("--unshare-net")
-            cmd.extend(["--", *argv])
-            return cmd
+    if backend == "bwrap":
+        return build_linux_bwrap_argv(
+            argv,
+            allow_write_dirs=allow_write_dirs,
+            deny_network=deny_network,
+            protect_secrets=protect_secrets,
+            gpu_passthrough=gpu_passthrough,
+            home_dir=home_dir,
+            dev_root=dev_root,
+            read_only_dirs=read_only_dirs,
+        )
 
-        if deny_network and shutil.which("unshare"):
-            if _UNSHARE_NET_SUPPORTED is None:
-                probe = subprocess.run(
-                    ["unshare", "-rn", "true"],
-                    capture_output=True,
-                    text=True,
-                )
-                _UNSHARE_NET_SUPPORTED = probe.returncode == 0
-            if _UNSHARE_NET_SUPPORTED:
-                return ["unshare", "-rn", "--", *argv]
+    if require_sandbox:
+        raise RuntimeError(
+            "OS sandbox required (--require-sandbox) but neither functional "
+            "Seatbelt nor bwrap is available"
+        )
+
+    # Only use the network-only unshare fallback when no filesystem sandbox was requested.
+    if not use_sandbox and deny_network and shutil.which("unshare"):
+        if _UNSHARE_NET_SUPPORTED is None:
+            probe = subprocess.run(
+                ["unshare", "-rn", "true"],
+                capture_output=True,
+                text=True,
+            )
+            _UNSHARE_NET_SUPPORTED = probe.returncode == 0
+        if _UNSHARE_NET_SUPPORTED:
+            return ["unshare", "-rn", "--", *argv]
 
     return list(argv)
+
+
+def make_sandbox_preexec_fn(
+    *,
+    max_file_bytes: int | None = 512 * 1024 * 1024,
+    disable_core_dumps: bool = True,
+):
+    def _preexec() -> None:
+        try:
+            import resource
+        except ImportError:
+            return
+        if disable_core_dumps:
+            try:
+                _soft, hard = resource.getrlimit(resource.RLIMIT_CORE)
+                target = 0
+                if hard != resource.RLIM_INFINITY:
+                    target = min(target, hard)
+                resource.setrlimit(resource.RLIMIT_CORE, (target, hard))
+            except (OSError, ValueError):
+                pass
+        if max_file_bytes is not None:
+            try:
+                _soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+                target = max_file_bytes
+                if hard != resource.RLIM_INFINITY:
+                    target = min(target, hard)
+                if target >= 0:
+                    resource.setrlimit(resource.RLIMIT_FSIZE, (target, hard))
+            except (OSError, ValueError):
+                pass
+
+    return _preexec
 
 
 @dataclass
@@ -188,6 +453,22 @@ def _apply_grafts(repo: Path, target_wt: Path, rel_paths: list[str]) -> list[Pat
     return created
 
 
+def _resolve_graft_targets(repo: Path, rel_paths: list[str]) -> list[Path]:
+    """Resolve existing host graft source paths for read-only sandbox enumeration."""
+    targets: list[Path] = []
+    repo_root = repo.resolve()
+    for raw in rel_paths:
+        rel = Path(raw)
+        if rel.is_absolute():
+            raise ValueError(f"Graft path must be relative: {raw!r}")
+        if any(part == ".." for part in rel.parts):
+            raise ValueError(f"Graft path must not traverse upwards: {raw!r}")
+        source = (repo_root / rel).resolve()
+        if source.exists() and source not in targets:
+            targets.append(source)
+    return targets
+
+
 def run_in_ephemeral_worktree(
     repo_dir: Path,
     argv: list[str],
@@ -201,6 +482,8 @@ def run_in_ephemeral_worktree(
     protect_secrets: bool = True,
     pass_env: list[str] | None = None,
     timeout: float = 300.0,
+    require_sandbox: bool = False,
+    gpu_passthrough: bool = False,
 ) -> BoxResult:
     repo = repo_dir.resolve()
     tmp_root = Path(tempfile.mkdtemp(prefix="ereme-box-"))
@@ -235,17 +518,22 @@ def run_in_ephemeral_worktree(
         grafted_in_wt = _apply_grafts(repo, wt_dir, grafts)
         if baseline_dir is not None:
             _apply_grafts(repo, baseline_dir, grafts)
+        graft_targets = _resolve_graft_targets(repo, grafts)
 
         t0 = time.monotonic()
         effective_deny_net = deny_network or offline_net
         effective_sandbox = use_seatbelt or offline_net
+        raw_argv = list(argv)
         exec_argv = wrap_sandbox_command(
-            list(argv),
+            raw_argv,
             allow_write_dirs=[wt_dir, tmp_root],
             sb_file=sb_file,
             use_sandbox=effective_sandbox,
             deny_network=effective_deny_net,
             protect_secrets=protect_secrets,
+            require_sandbox=require_sandbox,
+            gpu_passthrough=gpu_passthrough,
+            read_only_dirs=[repo, *graft_targets],
         )
 
         base_env, _ = _scrub_sensitive_env(os.environ, pass_env=pass_env, enabled=protect_secrets)
@@ -253,6 +541,11 @@ def run_in_ephemeral_worktree(
         if baseline_dir is not None:
             env["EREME_BASELINE"] = str(baseline_dir)
 
+        preexec_fn = (
+            make_sandbox_preexec_fn()
+            if os.name == "posix" and exec_argv != raw_argv
+            else None
+        )
         proc = subprocess.run(
             exec_argv,
             cwd=str(wt_dir),
@@ -260,6 +553,7 @@ def run_in_ephemeral_worktree(
             text=True,
             timeout=timeout,
             env=env,
+            preexec_fn=preexec_fn,
         )
         duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
@@ -339,12 +633,22 @@ def diff_test_patch(
     pass_env: list[str] | None = None,
     timeout: float = 300.0,
     lang: str = "",
+    require_sandbox: bool = False,
+    gpu_passthrough: bool = False,
+    no_sandbox: bool = False,
 ) -> DiffTestResult:
     t0 = time.monotonic()
     repo = repo_dir.resolve()
     patch = patch_path.resolve()
     grafts = list(graft_paths or [])
     inject_src = inject_test.resolve() if inject_test is not None else None
+    graft_targets = _resolve_graft_targets(repo, grafts)
+    use_sandbox = (not no_sandbox) and (
+        use_seatbelt
+        or offline_net
+        or require_sandbox
+        or probe_sandbox_backend(deny_network=offline_net) != "none"
+    )
 
     def _elapsed_ms() -> float:
         return round((time.monotonic() - t0) * 1000.0, 1)
@@ -366,10 +670,13 @@ def diff_test_patch(
     if inject_dest is not None:
         inject_rel = _validate_relative_path(inject_dest, label="inject_dest")
 
-    def _run_phase(apply_patch: bool, label: str) -> tuple[int, str, str, bool]:
+    def _run_phase(
+        apply_patch: bool, label: str, phase_name: str
+    ) -> tuple[int, str, str, bool]:
         tmp_root = Path(tempfile.mkdtemp(prefix=f"ereme-diff-{label}-"))
         wt = tmp_root / "wt"
-        sb_file = tmp_root / "policy.sb"
+        phase_cache = tmp_root / f"cache_{phase_name}"
+        sb_file = tmp_root / f"policy_{phase_name}.sb"
         try:
             subprocess.run(
                 ["git", "-C", str(repo), "worktree", "add", "--detach", str(wt), ref],
@@ -393,16 +700,29 @@ def diff_test_patch(
                 shutil.copy2(inject_src, dest)
 
             if argv:
+                raw_argv = list(argv)
                 exec_argv = wrap_sandbox_command(
-                    list(argv),
-                    allow_write_dirs=[wt, tmp_root],
+                    raw_argv,
+                    allow_write_dirs=[wt, phase_cache],
                     sb_file=sb_file,
-                    use_sandbox=use_seatbelt or offline_net,
+                    use_sandbox=use_sandbox,
                     deny_network=offline_net,
                     protect_secrets=True,
+                    require_sandbox=require_sandbox,
+                    gpu_passthrough=gpu_passthrough,
+                    read_only_dirs=[repo, *graft_targets],
                 )
                 base_env, _ = _scrub_sensitive_env(os.environ, pass_env=pass_env)
-                env = {**base_env, "EREME_BOX": "1", "TMPDIR": str(tmp_root)}
+                env = {
+                    **build_isolated_cache_env(phase_cache, base_env),
+                    "EREME_BOX": "1",
+                    "TMPDIR": str(phase_cache),
+                }
+                preexec_fn = (
+                    make_sandbox_preexec_fn()
+                    if os.name == "posix" and exec_argv != raw_argv
+                    else None
+                )
                 proc = subprocess.run(
                     exec_argv,
                     cwd=str(wt),
@@ -410,6 +730,7 @@ def diff_test_patch(
                     text=True,
                     timeout=timeout,
                     env=env,
+                    preexec_fn=preexec_fn,
                 )
                 return proc.returncode, proc.stdout, proc.stderr, False
 
@@ -425,21 +746,30 @@ def diff_test_patch(
                     cwd: Path,
                     extra_env: dict[str, str] | None = None,
                 ) -> tuple[int, str, str]:
+                    raw_cmd = list(cmd_argv)
                     wrapped = wrap_sandbox_command(
-                        list(cmd_argv),
-                        allow_write_dirs=[wt, tmp_root],
+                        raw_cmd,
+                        allow_write_dirs=[wt, phase_cache],
                         sb_file=sb_file,
-                        use_sandbox=use_seatbelt or offline_net,
+                        use_sandbox=use_sandbox,
                         deny_network=offline_net,
                         protect_secrets=True,
+                        require_sandbox=require_sandbox,
+                        gpu_passthrough=gpu_passthrough,
+                        read_only_dirs=[repo, *graft_targets],
                     )
                     base_env, _ = _scrub_sensitive_env(os.environ, pass_env=pass_env)
                     run_env = {
-                        **base_env,
+                        **build_isolated_cache_env(phase_cache, base_env),
                         "EREME_BOX": "1",
-                        "TMPDIR": str(tmp_root),
+                        "TMPDIR": str(phase_cache),
                         **(extra_env or {}),
                     }
+                    preexec_fn = (
+                        make_sandbox_preexec_fn()
+                        if os.name == "posix" and wrapped != raw_cmd
+                        else None
+                    )
                     rproc = subprocess.run(
                         wrapped,
                         cwd=str(cwd),
@@ -447,6 +777,7 @@ def diff_test_patch(
                         text=True,
                         timeout=timeout,
                         env=run_env,
+                        preexec_fn=preexec_fn,
                     )
                     return rproc.returncode, rproc.stdout, rproc.stderr
 
@@ -466,7 +797,7 @@ def diff_test_patch(
             )
             shutil.rmtree(tmp_root, ignore_errors=True)
 
-    u_rc, u_out, u_err, _ = _run_phase(False, "unpatched")
+    u_rc, u_out, u_err, _ = _run_phase(False, "unpatched", "unpatched")
     if u_rc == 0:
         return DiffTestResult(
             passed=False,
@@ -480,7 +811,7 @@ def diff_test_patch(
             duration_ms=_elapsed_ms(),
         )
 
-    p_rc, p_out, p_err, apply_failed = _run_phase(True, "patched")
+    p_rc, p_out, p_err, apply_failed = _run_phase(True, "patched", "patched")
     if apply_failed:
         return DiffTestResult(
             passed=False,
@@ -526,6 +857,8 @@ def build_mcp_jail_plan(
     allow_write: list[Path] | None = None,
     offline_net: bool = False,
     pass_env: list[str] | None = None,
+    require_sandbox: bool = False,
+    gpu_passthrough: bool = False,
 ) -> tuple[list[str], dict[str, str], list[str], Path]:
     tmp_root = Path(tempfile.mkdtemp(prefix="ereme-mcp-"))
     env, scrubbed_keys = _scrub_sensitive_env(os.environ, pass_env=pass_env)
@@ -537,6 +870,8 @@ def build_mcp_jail_plan(
         use_sandbox=True,
         deny_network=offline_net,
         protect_secrets=True,
+        require_sandbox=require_sandbox,
+        gpu_passthrough=gpu_passthrough,
     )
     return wrapped_argv, env, scrubbed_keys, tmp_root
 
@@ -698,6 +1033,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Enforce offline sandbox (bwrap/Seatbelt/unshare) for the command",
     )
     run_p.add_argument(
+        "--require-sandbox",
+        action="store_true",
+        help="Fail closed (exit 78) unless a functional OS sandbox is available",
+    )
+    run_p.add_argument(
+        "--gpu-passthrough",
+        action="store_true",
+        help="Bind host GPU device nodes into the Linux bwrap sandbox",
+    )
+    run_p.add_argument(
         "--keep-patch",
         default=None,
         help="Save captured unified diff to file before cleanup",
@@ -754,6 +1099,21 @@ def main(argv: list[str] | None = None) -> int:
         help="Enforce write confinement (macOS Seatbelt / Linux bwrap)",
     )
     diff_p.add_argument(
+        "--require-sandbox",
+        action="store_true",
+        help="Fail closed (exit 78) unless a functional OS sandbox is available",
+    )
+    diff_p.add_argument(
+        "--gpu-passthrough",
+        action="store_true",
+        help="Bind host GPU device nodes into the Linux bwrap sandbox",
+    )
+    diff_p.add_argument(
+        "--no-sandbox",
+        action="store_true",
+        help="Disable OS sandboxing (run diff-test phases without Seatbelt/bwrap)",
+    )
+    diff_p.add_argument(
         "--lang",
         choices=list(SUPPORTED_LANGS),
         default=None,
@@ -781,6 +1141,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     mcp_p.add_argument(
         "--offline-net", action="store_true", help="Block outbound network access"
+    )
+    mcp_p.add_argument(
+        "--require-sandbox",
+        action="store_true",
+        help="Fail closed (exit 78) unless a functional OS sandbox is available",
+    )
+    mcp_p.add_argument(
+        "--gpu-passthrough",
+        action="store_true",
+        help="Bind host GPU device nodes into the Linux bwrap sandbox",
     )
     mcp_p.add_argument(
         "--pass-env",
@@ -853,18 +1223,24 @@ def main(argv: list[str] | None = None) -> int:
             cmd = cmd[1:]
         if not cmd:
             run_p.error("Provide a command after `--`, e.g.: ereme run -- pytest -q")
-        res = run_in_ephemeral_worktree(
-            Path(args.repo),
-            cmd,
-            ref=args.ref,
-            graft_paths=args.graft,
-            baseline_ref=args.with_baseline,
-            use_seatbelt=args.seatbelt,
-            deny_network=args.deny_network,
-            offline_net=args.offline_net,
-            protect_secrets=not args.allow_host_secrets,
-            timeout=args.timeout,
-        )
+        try:
+            res = run_in_ephemeral_worktree(
+                Path(args.repo),
+                cmd,
+                ref=args.ref,
+                graft_paths=args.graft,
+                baseline_ref=args.with_baseline,
+                use_seatbelt=args.seatbelt,
+                deny_network=args.deny_network,
+                offline_net=args.offline_net,
+                protect_secrets=not args.allow_host_secrets,
+                timeout=args.timeout,
+                require_sandbox=args.require_sandbox,
+                gpu_passthrough=args.gpu_passthrough,
+            )
+        except RuntimeError as exc:
+            sys.stderr.write(f"ereme sandbox error: {exc}\n")
+            return 78
         if args.keep_patch and res.diff:
             Path(args.keep_patch).write_text(res.diff, encoding="utf-8")
         if args.json:
@@ -888,19 +1264,26 @@ def main(argv: list[str] | None = None) -> int:
                 diff_p.error(
                     "Provide a command after `--`, e.g.: ereme diff-test --patch fix.diff -- pytest -q"
                 )
-        res = diff_test_patch(
-            Path(args.repo),
-            Path(args.patch),
-            cmd,
-            ref=args.ref,
-            inject_test=Path(args.inject_test) if args.inject_test else None,
-            inject_dest=args.inject_dest,
-            graft_paths=args.graft,
-            offline_net=args.offline_net,
-            use_seatbelt=args.seatbelt,
-            timeout=args.timeout,
-            lang=run_lang,
-        )
+        try:
+            res = diff_test_patch(
+                Path(args.repo),
+                Path(args.patch),
+                cmd,
+                ref=args.ref,
+                inject_test=Path(args.inject_test) if args.inject_test else None,
+                inject_dest=args.inject_dest,
+                graft_paths=args.graft,
+                offline_net=args.offline_net,
+                use_seatbelt=args.seatbelt,
+                timeout=args.timeout,
+                lang=run_lang,
+                require_sandbox=args.require_sandbox,
+                gpu_passthrough=args.gpu_passthrough,
+                no_sandbox=args.no_sandbox,
+            )
+        except RuntimeError as exc:
+            sys.stderr.write(f"ereme sandbox error: {exc}\n")
+            return 78
         if args.json:
             print(json.dumps(asdict(res), indent=2))
         else:
@@ -921,12 +1304,18 @@ def main(argv: list[str] | None = None) -> int:
             mcp_p.error(
                 "Provide an MCP command after `--`, e.g.: ereme mcp-jail -- npx -y server"
             )
-        wrapped_argv, env, scrubbed_keys, tmp_root = build_mcp_jail_plan(
-            cmd,
-            allow_write=[Path(p) for p in args.allow_write],
-            offline_net=args.offline_net,
-            pass_env=args.pass_env,
-        )
+        try:
+            wrapped_argv, env, scrubbed_keys, tmp_root = build_mcp_jail_plan(
+                cmd,
+                allow_write=[Path(p) for p in args.allow_write],
+                offline_net=args.offline_net,
+                pass_env=args.pass_env,
+                require_sandbox=args.require_sandbox,
+                gpu_passthrough=args.gpu_passthrough,
+            )
+        except RuntimeError as exc:
+            sys.stderr.write(f"ereme sandbox error: {exc}\n")
+            return 78
         if args.dry_run:
             try:
                 print(
