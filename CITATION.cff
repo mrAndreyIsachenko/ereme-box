@@ -11,8 +11,8 @@ authors:
 repository-code: "https://github.com/mrAndreyIsachenko/ereme-box"
 url: "https://tenet-lab.org"
 license: MIT
-version: 0.3.1
-date-released: "2026-12-21"
+version: 0.3.3
+date-released: "2026-12-31"
 references:
   - type: software
     title: "Tenet Lab Software Archive"
