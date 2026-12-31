@@ -12,7 +12,7 @@ from ereme_box.runners import (
 
 
 def test_version_is_032():
-    assert __version__ == "0.3.2"
+    assert __version__ == "0.3.3"
 
 
 def test_go_runner_multimodule_ephemeral_go_work_and_cleanup(tmp_path):
